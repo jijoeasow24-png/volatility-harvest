@@ -110,6 +110,24 @@ function getPnlPct(p){return p.buyPrice<=0?0:(p.currentPrice-p.buyPrice)/p.buyPr
 function getCircuitLevel(dd){if(dd<=-15)return CIRCUIT_LEVELS[4];if(dd<=-12)return CIRCUIT_LEVELS[3];if(dd<=-10)return CIRCUIT_LEVELS[2];if(dd<=-5)return CIRCUIT_LEVELS[1];return CIRCUIT_LEVELS[0];}
 function timeAgo(ts){const d=(Date.now()/1000)-ts;if(d<3600)return Math.floor(d/60)+'m ago';if(d<86400)return Math.floor(d/3600)+'h ago';return Math.floor(d/86400)+'d ago';}
 function daysUntil(ds){const d=new Date(ds+'T00:00:00'),n=new Date();n.setHours(0,0,0,0);return Math.round((d-n)/864e5);}
+const nyDateStr=()=>new Date().toLocaleDateString('en-CA',{timeZone:'America/New_York'});
+function beepPattern(type){
+  try{
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(!Ctx)return;
+    const ctx=new Ctx();
+    const tones=type==='BUY'?[660,880]:[700,440];
+    let t=ctx.currentTime;
+    tones.forEach((f,i)=>{
+      const o=ctx.createOscillator(),g=ctx.createGain();
+      o.type='sine';o.frequency.value=f;o.connect(g);g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.2,t+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+0.22);
+      o.start(t);o.stop(t+0.24);
+      t+=0.18+i*0.02;
+    });
+    setTimeout(()=>{try{ctx.close();}catch(e){}},900);
+  }catch(e){}
+}
 function exportCSV(positions){const h='Ticker,Name,Role,Theme,BuyPrice,CurrentPrice,Shares,Cost,Value,PnL,PnL%,Signal\n';const rows=positions.map(p=>{const s=getSignal(p),pct=getPnlPct(p),c=p.buyPrice*p.shares,v=p.currentPrice*p.shares;return`${p.ticker},${p.name},${p.role},${p.theme},${p.buyPrice},${p.currentPrice},${p.shares},${c.toFixed(2)},${v.toFixed(2)},${(v-c).toFixed(2)},${pct.toFixed(1)}%,${s.name}`;}).join('\n');const b=new Blob([h+rows],{type:'text/csv'});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;a.download=`VH_Portfolio_${new Date().toISOString().slice(0,10)}.csv`;a.click();URL.revokeObjectURL(u);}
 
 // ─── ICONS ──────────────────────────────────────────────────────────────────
@@ -186,6 +204,10 @@ function AppProvider({children,demoMode=false}){
   const [monthlyHistory,setMonthlyHistory]=useState([]);const [actionChecks,setActionChecks]=useState({});
   const [notification,setNotification]=useState(null);
   const [monthlyBudget,setMonthlyBudget]=useState(()=>parseFloat(localStorage.getItem('vh_monthly_budget'))||2000);
+  const [qqqCfg,setQqqCfg]=useState(()=>{try{return {ticker:'QQQ',dropPct:3,recoveryPct:3,armed:false,soundOn:true,...JSON.parse(localStorage.getItem('vh_qqq_cfg')||'{}')};}catch{return {ticker:'QQQ',dropPct:3,recoveryPct:3,armed:false,soundOn:true};}});
+  const [qqqLive,setQqqLive]=useState(null);
+  const [qqqEngine,setQqqEngine]=useState(()=>{try{return JSON.parse(localStorage.getItem('vh_qqq_engine')||'null');}catch{return null;}});
+  const [qqqError,setQqqError]=useState(null);
   const initialized=useRef(false);
 
   useEffect(()=>{document.documentElement.setAttribute('data-theme',theme);localStorage.setItem('vh_theme',theme);},[theme]);
@@ -246,6 +268,62 @@ function AppProvider({children,demoMode=false}){
 
   useEffect(()=>{if(!initialized.current||positionsValue===0)return;const now=new Date();const key=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;setMonthlyHistory(prev=>{const idx=prev.findIndex(h=>h.month===key);const entry={month:key,value:Math.round(positionsValue),cost:Math.round(positionsCost),pnl:Math.round(totalPnL),date:now.toISOString()};if(idx>=0){const n=[...prev];n[idx]=entry;return n;}return[...prev,entry].slice(-12);});},[positionsValue]);
 
+  // ── QQQ DROP/RECOVERY ALERT ENGINE ──────────────────────────────────────
+  useEffect(()=>{localStorage.setItem('vh_qqq_cfg',JSON.stringify(qqqCfg));},[qqqCfg]);
+  useEffect(()=>{if(qqqEngine)localStorage.setItem('vh_qqq_engine',JSON.stringify(qqqEngine));},[qqqEngine]);
+  const updateQqqCfg=(patch)=>setQqqCfg(prev=>({...prev,...patch}));
+
+  const pollQqq=useCallback(async()=>{
+    const ticker=(qqqCfg.ticker||'QQQ').toUpperCase();
+    try{
+      const r=await fetch(`/api/qqq-alert?ticker=${encodeURIComponent(ticker)}`);
+      const data=await r.json();
+      if(data.error){setQqqError(data.error);return;}
+      setQqqError(null);
+      setQqqLive(data);
+      setQqqEngine(prev=>{
+        const today=nyDateStr();
+        let eng=(prev&&prev.date===today&&prev.ticker===data.ticker)?prev:{date:today,ticker:data.ticker,state:'watching',peak:data.dayHigh,trough:null,signals:[]};
+        if(data.marketState!=='REGULAR')return eng;
+        let{state,peak,trough,signals}=eng;
+        signals=signals.slice();
+        let fired=null;
+        if(state==='watching'){
+          peak=peak==null?data.price:Math.max(peak,data.price);
+          const dd=peak>0?(peak-data.price)/peak*100:0;
+          if(dd>=qqqCfg.dropPct){
+            fired={type:'BUY',price:data.price,ref:peak,movePct:Math.round(dd*100)/100,time:Date.now()};
+            signals.push(fired);state='holding';trough=data.price;
+          }
+        }else{
+          trough=trough==null?data.price:Math.min(trough,data.price);
+          const rec=trough>0?(data.price-trough)/trough*100:0;
+          if(rec>=qqqCfg.recoveryPct){
+            fired={type:'SELL',price:data.price,ref:trough,movePct:Math.round(rec*100)/100,time:Date.now()};
+            signals.push(fired);state='watching';peak=data.price;trough=null;
+          }
+        }
+        if(fired){
+          setNotification({type:fired.type==='BUY'?'success':'info',text:`${fired.type==='BUY'?'🟢 BUY':'🔴 SELL'} signal: ${eng.ticker} ${fired.type==='BUY'?'dropped':'recovered'} ${fired.movePct}% — now $${fired.price}`});
+          if(qqqCfg.soundOn)beepPattern(fired.type);
+          if(typeof Notification!=='undefined'&&Notification.permission==='granted'){
+            try{new Notification(`${eng.ticker} ${fired.type} signal`,{body:`${fired.type==='BUY'?'Dropped':'Recovered'} ${fired.movePct}% → $${fired.price}`});}catch(e){}
+          }
+        }
+        return{...eng,state,peak,trough,signals};
+      });
+    }catch(e){setQqqError('Fetch failed');}
+  },[qqqCfg.ticker,qqqCfg.dropPct,qqqCfg.recoveryPct,qqqCfg.soundOn]);
+
+  useEffect(()=>{
+    if(!initialized.current||!qqqCfg.armed)return;
+    pollQqq();
+    const t=setInterval(pollQqq,20000);
+    return()=>clearInterval(t);
+  },[qqqCfg.armed,qqqCfg.ticker,qqqCfg.dropPct,qqqCfg.recoveryPct,qqqCfg.soundOn]);
+
+  const resetQqqEngine=()=>setQqqEngine({date:nyDateStr(),ticker:(qqqCfg.ticker||'QQQ').toUpperCase(),state:'watching',peak:qqqLive?.dayHigh??null,trough:null,signals:[]});
+
   const addPosition=(p)=>setPositions(prev=>[...prev,{...p,id:Date.now()}]);
   const updatePosition=(id,data)=>setPositions(prev=>prev.map(p=>p.id===id?{...p,...data}:p));
   const deletePosition=(id)=>setPositions(prev=>prev.filter(p=>p.id!==id));
@@ -253,7 +331,7 @@ function AppProvider({children,demoMode=false}){
   const toggleActionCheck=(key)=>setActionChecks(prev=>({...prev,[key]:!prev[key]}));
   const updateBudget=(v)=>{setMonthlyBudget(v);localStorage.setItem('vh_monthly_budget',v.toString());};
 
-  return<AppContext.Provider value={{theme,toggleTheme,positions,setPositions,portfolioPeak,setPeak,portfolioTotal,regime,setRegime,regimeAnswers,setRegimeAnswers,lastRegimeCheck,setLastRegimeCheck,autoRegimeData,autoRegimeLoading,fetchAutoRegime,regimeProb,quotes,sparklines,technicals,volatility,benchmark,earnings,priceAlerts,setPriceAlerts,isRefreshing,lastRefresh,refreshError,refreshPrices,positionsValue,positionsCost,totalPnL,totalPnLPct,drawdown,circuitLevel,actionableSignals,addPosition,updatePosition,deletePosition,resetPositions,monthlyHistory,actionChecks,toggleActionCheck,notification,setNotification,monthlyBudget,updateBudget,demoMode}}>{children}</AppContext.Provider>;
+  return<AppContext.Provider value={{theme,toggleTheme,positions,setPositions,portfolioPeak,setPeak,portfolioTotal,regime,setRegime,regimeAnswers,setRegimeAnswers,lastRegimeCheck,setLastRegimeCheck,autoRegimeData,autoRegimeLoading,fetchAutoRegime,regimeProb,quotes,sparklines,technicals,volatility,benchmark,earnings,priceAlerts,setPriceAlerts,isRefreshing,lastRefresh,refreshError,refreshPrices,positionsValue,positionsCost,totalPnL,totalPnLPct,drawdown,circuitLevel,actionableSignals,addPosition,updatePosition,deletePosition,resetPositions,monthlyHistory,actionChecks,toggleActionCheck,notification,setNotification,monthlyBudget,updateBudget,demoMode,qqqCfg,updateQqqCfg,qqqLive,qqqEngine,qqqError,pollQqq,resetQqqEngine}}>{children}</AppContext.Provider>;
 }
 const useApp=()=>useContext(AppContext);
 
@@ -2597,10 +2675,106 @@ function DiscoverTabWrapper(){
   return<div><div style={{display:'flex',gap:6,marginBottom:12,overflowX:'auto',paddingBottom:2}}>{[{id:'picks',label:'Smart Picks'},{id:'intel',label:'Intel'},{id:'markets',label:'Markets'},{id:'watchlist',label:'Watchlist'}].map(t=><button key={t.id} className={'chip '+(sub===t.id?'active':'')} onClick={()=>setSub(t.id)} style={{whiteSpace:'nowrap'}}>{t.label}</button>)}</div>{sub==='picks'&&<InsightsTab/>}{sub==='intel'&&<IntelTab/>}{sub==='markets'&&<MarketsTab/>}{sub==='watchlist'&&<WatchlistTab/>}</div>;
 }
 
+// ─── QQQ DIP/RECOVERY ALERT TAB ──────────────────────────────────────────────
+function QqqAlertTab(){
+  const app=useApp();
+  const cfg=app.qqqCfg;
+  const live=app.qqqLive;
+  const eng=app.qqqEngine;
+  const [notifPerm,setNotifPerm]=useState(typeof Notification!=='undefined'?Notification.permission:'unsupported');
+  const [tickerInput,setTickerInput]=useState(cfg.ticker);
+  useEffect(()=>{setTickerInput(cfg.ticker);},[cfg.ticker]);
+
+  const requestNotif=()=>{if(typeof Notification==='undefined')return;Notification.requestPermission().then(p=>setNotifPerm(p));};
+
+  const msLabel={REGULAR:'Market Open',PRE:'Pre-Market',POST:'After Hours',POSTPOST:'Closed',CLOSED:'Closed'}[live?.marketState]||'Unknown';
+
+  let progressPct=0,progressLabel='',targetPrice=null;
+  if(live&&eng&&eng.state==='watching'){
+    const peak=eng.peak??live.dayHigh;
+    const dd=peak>0?(peak-live.price)/peak*100:0;
+    progressPct=Math.max(0,Math.min(100,dd/cfg.dropPct*100));
+    targetPrice=Math.round(peak*(1-cfg.dropPct/100)*100)/100;
+    progressLabel=`Down ${dd.toFixed(2)}% from peak $${peak.toFixed(2)} · needs ${cfg.dropPct}% to trigger BUY`;
+  }else if(live&&eng&&eng.state==='holding'){
+    const trough=eng.trough??live.price;
+    const rec=trough>0?(live.price-trough)/trough*100:0;
+    progressPct=Math.max(0,Math.min(100,rec/cfg.recoveryPct*100));
+    targetPrice=Math.round(trough*(1+cfg.recoveryPct/100)*100)/100;
+    progressLabel=`Up ${rec.toFixed(2)}% from low $${trough.toFixed(2)} · needs ${cfg.recoveryPct}% to trigger SELL`;
+  }
+
+  const signals=(eng?.signals||[]).slice().reverse();
+
+  return<div className="fade-in">
+    <div className="page-header"><div><div className="page-title">QQQ Dip Alert</div><div style={{fontSize:11,color:'var(--text3)',marginTop:2}}>{live?`Last check ${new Date(live.asOf).toLocaleTimeString()}`:'Not polling yet'}</div></div><div className="header-actions"><button className="theme-toggle" onClick={app.toggleTheme}>{app.theme==='dark'?<Icon name="sun" size={16}/>:<Icon name="moon" size={16}/>}</button><button className="refresh-btn" onClick={app.pollQqq}><Icon name="refresh" size={14}/></button></div></div>
+
+    <div className="card">
+      <div className="card-header"><span className="card-title">⚙️ Strategy</span><Toggle value={cfg.armed} onChange={v=>app.updateQqqCfg({armed:v})}/></div>
+      <div className="divider"/>
+      <div style={{fontSize:12,color:'var(--text2)',marginBottom:10}}>Buy after a <b>{cfg.dropPct}%</b> intraday drop from the day's peak. Sell after a <b>{cfg.recoveryPct}%</b> recovery off that dip's low. Resets automatically for the next dip after each sell.</div>
+      <div className="form-row"><label className="form-label">Ticker</label><input value={tickerInput} onChange={e=>setTickerInput(e.target.value.toUpperCase())} onBlur={()=>app.updateQqqCfg({ticker:tickerInput||'QQQ'})} style={{textTransform:'uppercase'}}/></div>
+      <div style={{display:'flex',gap:10}}>
+        <div className="form-row" style={{flex:1}}><label className="form-label">Buy trigger (drop %)</label><input type="number" step="0.1" min="0.1" value={cfg.dropPct} onChange={e=>app.updateQqqCfg({dropPct:parseFloat(e.target.value)||0})}/></div>
+        <div className="form-row" style={{flex:1}}><label className="form-label">Sell trigger (recovery %)</label><input type="number" step="0.1" min="0.1" value={cfg.recoveryPct} onChange={e=>app.updateQqqCfg({recoveryPct:parseFloat(e.target.value)||0})}/></div>
+      </div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginTop:8}}>
+        <span style={{fontSize:12,fontWeight:600}}>🔊 Sound on alert</span>
+        <Toggle value={cfg.soundOn} onChange={v=>app.updateQqqCfg({soundOn:v})}/>
+      </div>
+      {notifPerm!=='unsupported'&&<div style={{marginTop:10}}>{notifPerm==='granted'?<Badge type="green">Browser notifications enabled</Badge>:<button className="btn btn-secondary btn-full" onClick={requestNotif}>Enable browser notifications</button>}</div>}
+      {!cfg.armed&&<div style={{marginTop:10,fontSize:11,color:'var(--orange)'}}>Alerts are off. Turn the toggle on above to start monitoring — this app must stay open in your browser to catch alerts.</div>}
+    </div>
+
+    {app.qqqError&&<div className="card" style={{borderColor:'var(--red)',background:'var(--red-bg)',fontSize:12,color:'var(--red)'}}>⚠️ {app.qqqError}</div>}
+
+    {live&&<div className="card">
+      <div className="card-header"><span className="card-title">{live.ticker}</span><Badge type={live.marketState==='REGULAR'?'green':'blue'}>{msLabel}</Badge></div>
+      <div className="divider"/>
+      <div style={{display:'flex',alignItems:'baseline',gap:8}}>
+        <span className="mono" style={{fontSize:28,fontWeight:800}}>${live.price.toFixed(2)}</span>
+        <span style={{fontSize:13,fontWeight:700,color:pnlColor(live.changePct)}}>{pnlSign(live.changePct)}{Math.abs(live.changePct).toFixed(2)}% today</span>
+      </div>
+      <div style={{display:'flex',gap:16,marginTop:6,fontSize:11,color:'var(--text3)'}}>
+        <span>Day high ${live.dayHigh.toFixed(2)}</span>
+        <span>Day low ${live.dayLow.toFixed(2)}</span>
+        <span>Prev close ${live.prevClose.toFixed(2)}</span>
+      </div>
+
+      <div className="divider"/>
+      <div style={{textAlign:'center',padding:'6px 0'}}>
+        <div style={{fontSize:14,fontWeight:800,color:eng?.state==='holding'?'var(--orange)':'var(--blue)'}}>{eng?.state==='holding'?'💰 HOLDING — WATCHING FOR RECOVERY':'🎯 WATCHING FOR DIP'}</div>
+        {targetPrice!=null&&<div style={{fontSize:11,color:'var(--text3)',marginTop:2}}>{progressLabel} · trigger at ${targetPrice.toFixed(2)}</div>}
+      </div>
+      <div className="progress-bar"><div className="progress-fill" style={{width:progressPct+'%',background:eng?.state==='holding'?'var(--orange)':'var(--blue)'}}/></div>
+
+      {live.marketState!=='REGULAR'&&<div style={{marginTop:10,fontSize:11,color:'var(--text3)',textAlign:'center'}}>Signal detection pauses outside regular market hours.</div>}
+    </div>}
+
+    <div className="card">
+      <div className="card-header"><span className="card-title">📋 Today's Signals</span><button className="btn btn-secondary" style={{padding:'4px 10px',fontSize:11}} onClick={app.resetQqqEngine}>Reset</button></div>
+      <div className="divider"/>
+      {signals.length===0&&<div style={{textAlign:'center',color:'var(--text3)',fontSize:12,padding:'12px 0'}}>No signals yet today.</div>}
+      {signals.map((s,i)=><div key={i} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'6px 0',borderBottom:i<signals.length-1?'1px solid var(--border)':'none'}}>
+        <div style={{display:'flex',alignItems:'center',gap:8}}>
+          <Badge type={s.type==='BUY'?'green':'red'}>{s.type}</Badge>
+          <span className="mono" style={{fontSize:13,fontWeight:700}}>${s.price.toFixed(2)}</span>
+        </div>
+        <div style={{textAlign:'right'}}>
+          <div style={{fontSize:11,color:'var(--text3)'}}>{s.type==='BUY'?'−':'+'}{s.movePct}%</div>
+          <div style={{fontSize:10,color:'var(--text3)'}}>{new Date(s.time).toLocaleTimeString()}</div>
+        </div>
+      </div>)}
+    </div>
+
+    <div className="card" style={{fontSize:11,color:'var(--text3)'}}>Prices are pulled from Yahoo Finance intraday data (typically delayed by about a minute) while this tab's toggle is armed and the app stays open. This is a mechanical tool, not investment advice — use your own judgment before trading.</div>
+  </div>;
+}
+
 // ─── MORE WRAPPER (Regime + Analyze) ────────────────────────────────────────
 function MoreTabWrapper(){
   const [sub,setSub]=useState('regime');
-  return<div><div style={{display:'flex',gap:6,marginBottom:12}}>{[{id:'regime',label:'Regime'},{id:'forecast',label:'Analyze'},{id:'dashboard',label:'Dashboard'}].map(t=><button key={t.id} className={'chip '+(sub===t.id?'active':'')} onClick={()=>setSub(t.id)}>{t.label}</button>)}</div>{sub==='regime'&&<RegimeTab/>}{sub==='forecast'&&<ForecastTab/>}{sub==='dashboard'&&<DashboardTab/>}</div>;
+  return<div><div style={{display:'flex',gap:6,marginBottom:12}}>{[{id:'regime',label:'Regime'},{id:'forecast',label:'Analyze'},{id:'dashboard',label:'Dashboard'},{id:'qqqalert',label:'QQQ Alert'}].map(t=><button key={t.id} className={'chip '+(sub===t.id?'active':'')} onClick={()=>setSub(t.id)}>{t.label}</button>)}</div>{sub==='regime'&&<RegimeTab/>}{sub==='forecast'&&<ForecastTab/>}{sub==='dashboard'&&<DashboardTab/>}{sub==='qqqalert'&&<QqqAlertTab/>}</div>;
 }
 
 function App(){
@@ -2675,7 +2849,7 @@ function AppContent({tab,setTab,tabs,onboarded,setOnboarded,demoMode,onExitDemo}
   const mainStyle=demoMode?{paddingTop:52}:{};
   return<div className="app">
     {demoMode&&<DemoBanner onSetup={onExitDemo}/>}
-    {app.notification&&<div style={{position:'fixed',top:demoMode?40:0,left:0,right:0,zIndex:200,padding:12,background:'linear-gradient(135deg,#b91c1c,#dc2626)',color:'#fff',fontSize:13,fontWeight:600,display:'flex',justifyContent:'space-between'}}><span>{app.notification.text}</span><button onClick={()=>app.setNotification(null)} style={{background:'none',border:'none',color:'#fff',fontWeight:700}}>✕</button></div>}
+    {app.notification&&<div style={{position:'fixed',top:demoMode?40:0,left:0,right:0,zIndex:200,padding:12,background:{success:'linear-gradient(135deg,#15803d,#16a34a)',info:'linear-gradient(135deg,#1d4ed8,#2563eb)'}[app.notification.type]||'linear-gradient(135deg,#b91c1c,#dc2626)',color:'#fff',fontSize:13,fontWeight:600,display:'flex',justifyContent:'space-between'}}><span>{app.notification.text}</span><button onClick={()=>app.setNotification(null)} style={{background:'none',border:'none',color:'#fff',fontWeight:700}}>✕</button></div>}
     <div className="main" style={mainStyle}>{tab==='today'&&<TodayTab setTab={setTab}/>}{tab==='portfolio'&&<PortfolioTabWrapper/>}{tab==='discover'&&<DiscoverTabWrapper/>}{tab==='more'&&<MoreTabWrapper/>}</div>
     <TabBar tab={tab} setTab={setTab} tabs={tabs}/>
     <button onClick={()=>setShowFeedback(true)} style={{position:'fixed',bottom:74,right:16,zIndex:100,background:'var(--blue)',color:'#fff',border:'none',borderRadius:24,padding:'8px 14px',fontSize:12,fontWeight:700,boxShadow:'0 4px 16px rgba(59,130,246,.4)',cursor:'pointer',display:'flex',alignItems:'center',gap:6}}><span style={{fontSize:14}}>💬</span> Feedback</button>
